@@ -96,7 +96,7 @@ class Motorista extends Model
 
     public function mapaAtual()
     {
-        // rota em andamento: designada hoje e ainda não encerrada (encerra às 00h)
+        // rota em andamento: entrega hoje e ainda não encerrada (encerra às 00h)
         return $this->hasOne(Mapa::class, 'motorista_id')->ativos()->latest('designado_em');
     }
 

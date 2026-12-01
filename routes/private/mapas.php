@@ -6,6 +6,7 @@ use App\Http\Controllers\MapasController;
 Route::get('', [MapasController::class, 'index']);
 Route::post('', [MapasController::class, 'store'])->middleware('can:mapas.cadastrar');
 Route::get('/{mapa}', [MapasController::class, 'show']);
+Route::put('/{id}', [MapasController::class, 'update'])->middleware('can:mapas.editar');
 
 Route::get('/{id}/clientes', [MapasController::class, 'clientes']);
 Route::get('/{id}/avarias', [MapasController::class, 'avarias']);
