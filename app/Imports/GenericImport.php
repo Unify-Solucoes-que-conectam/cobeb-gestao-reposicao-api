@@ -340,7 +340,7 @@ class GenericImport
         $filialId = $this->resolveFilialObrigatoria($codFilial);
 
         // Reimportar um mapa substitui os dados (motorista, data, placa e clientes).
-        // A importação conta como designação: a rota vale até as 00h do dia da importação.
+        // A importação conta como designação; o status da rota segue a data de entrega.
         $mapa = Mapa::firstOrNew(['codigo' => $codigo, 'filial_id' => $filialId]);
         $mapa->fill([
             'data_entrega' => $this->toDate($dataEntrega),

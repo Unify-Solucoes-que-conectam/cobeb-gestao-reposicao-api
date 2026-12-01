@@ -140,6 +140,116 @@ class MapasController extends Controller
         }
     }
 
+    /**
+     * Edição do mapa: somente filial, data de entrega, placa e motorista.
+     * O status é recalculado pela data de entrega (passou => encerrado; hoje => em andamento;
+     * futura => agendado). Ao trocar a filial, os clientes de outra filial são desvinculados.
+     */
+    public function update(Request $request, string $mapaId)
+    {
+        $mapa = Mapa::find($mapaId);
+        if (!$mapa) {
+            return response()->json(['success' => false, 'message' => 'Mapa não encontrado.'], 404);
+        }
+
+        $tenant = Tenant::atual();
+
+        // numa filial, só edita mapas da filial conectada e não pode trocá-la
+        if (!$tenant->geral && $tenant->id()) {
+            if ($mapa->filial_id !== $tenant->id()) {
+                return response()->json(['success' => false, 'message' => 'Mapa não encontrado.'], 404);
+            }
+            $request->merge(['filial_id' => $tenant->id()]);
+        }
+
+        $dados = $request->validate([
+            'filial_id'     => ['required', 'string', 'exists:filiais,id'],
+            'data_entrega'  => ['required', 'date'],
+            'placa'         => ['required', 'string', 'max:10'],
+            'motorista_id'  => ['nullable', 'string', 'exists:motoristas,id'],
+        ], [
+            'filial_id.required'    => 'Informe a filial do mapa.',
+            'filial_id.exists'      => 'Filial não encontrada.',
+            'data_entrega.required' => 'Informe a data de entrega.',
+            'placa.required'        => 'Informe a placa do veículo.',
+            'motorista_id.exists'   => 'Motorista não encontrado.',
+        ]);
+
+        $filialId = $dados['filial_id'];
+        $dataEntrega = \Illuminate\Support\Carbon::parse($dados['data_entrega'])->toDateString();
+        $motoristaId = $dados['motorista_id'] ?? null;
+        $trocouFilial = $mapa->filial_id !== $filialId;
+        $trocouData = substr((string) $mapa->data_entrega, 0, 10) !== $dataEntrega;
+        $trocouMotorista = $mapa->motorista_id !== $motoristaId;
+
+        // uma nova data de entrega não pode ser anterior a hoje (a data atual pode ser mantida)
+        if ($trocouData && $dataEntrega < today()->toDateString()) {
+            return response()->json(['success' => false, 'message' => 'A data de entrega não pode ser anterior a hoje.'], 422);
+        }
+
+        if ($trocouFilial && Mapa::where('codigo', $mapa->codigo)->where('filial_id', $filialId)->where('id', '!=', $mapa->id)->exists()) {
+            return response()->json(['success' => false, 'message' => "Já existe um mapa com o código {$mapa->codigo} na filial selecionada."], 422);
+        }
+
+        if ($trocouMotorista && !$request->user()->can('mapas.designar_motorista')) {
+            return response()->json(['success' => false, 'message' => 'Seu grupo não tem permissão para designar motoristas.'], 403);
+        }
+
+        // o motorista precisa ser da filial do mapa (inclusive quando só a filial muda)
+        if ($motoristaId) {
+            $motorista = Motorista::find($motoristaId);
+            if ($motorista->filial_id !== $filialId) {
+                return response()->json(['success' => false, 'message' => 'O motorista não pertence à filial do mapa.'], 422);
+            }
+            if ($trocouMotorista && $motorista->status !== 'ativo') {
+                return response()->json(['success' => false, 'message' => 'Apenas motoristas ativos podem ser designados.'], 422);
+            }
+        }
+
+        try {
+            $removidos = DB::transaction(function () use ($mapa, $filialId, $dataEntrega, $dados, $motoristaId, $trocouFilial, $trocouMotorista) {
+                $mapa->filial_id = $filialId;
+                $mapa->data_entrega = $dataEntrega;
+                $mapa->placa = mb_strtoupper(trim($dados['placa']));
+
+                if ($trocouMotorista) {
+                    $mapa->designar($motoristaId);
+                }
+
+                // o status acompanha a data de entrega
+                $mapa->sincronizarEncerramento();
+                $mapa->save();
+
+                // clientes precisam ser da filial do mapa
+                if (!$trocouFilial) {
+                    return 0;
+                }
+
+                return ClientesMapa::query()
+                    ->where('mapa_id', $mapa->id)
+                    ->whereHas('cliente', fn ($q) => $q->whereNotNull('filial_id')->where('filial_id', '!=', $filialId))
+                    ->delete();
+            });
+
+            $mensagem = "Mapa {$mapa->codigo} atualizado com sucesso.";
+            if ($removidos > 0) {
+                $mensagem .= " {$removidos} cliente(s) de outra filial foram desvinculados.";
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => $mensagem,
+                'data'    => new MapaResource($mapa->load(['clientes.cliente', 'motorista', 'filial'])),
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Erro ao atualizar o mapa.',
+                'error'   => $e->getMessage()
+            ], 500);
+        }
+    }
+
     public function show(Mapa $mapa)
     {
         try {

@@ -31,7 +31,7 @@ class MapaResource extends JsonResource
             'data_entrega' => $this->data_entrega,
             'designado_em' => $this->designado_em,
             'encerrado_em' => $this->encerrado_em,
-            'status' => $this->status, // nao_designado | em_andamento | encerrado
+            'status' => $this->status, // nao_designado | agendado | em_andamento | encerrado
             'placa' => $this->placa,
         ];
     }

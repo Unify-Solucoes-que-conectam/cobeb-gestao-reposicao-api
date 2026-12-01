@@ -14,6 +14,7 @@ return [
         'avarias.reenviar_whatsapp' => ['modulo' => 'Avarias', 'descricao' => 'Reenviar a notificação de WhatsApp ao cliente'],
         'importacoes.importar' => ['modulo' => 'Importações', 'descricao' => 'Importar dados (clientes, motoristas, mapas, vendas e trocas)'],
         'mapas.cadastrar' => ['modulo' => 'Mapas', 'descricao' => 'Cadastrar novos mapas (rotas) sem importação'],
+        'mapas.editar' => ['modulo' => 'Mapas', 'descricao' => 'Editar filial, data de entrega, placa e motorista do mapa'],
         'mapas.designar_motorista' => ['modulo' => 'Mapas', 'descricao' => 'Designar ou trocar o motorista do mapa'],
         'mapas.alterar_clientes' => ['modulo' => 'Mapas', 'descricao' => 'Adicionar ou remover clientes do mapa'],
         'motoristas.gerenciar' => ['modulo' => 'Motoristas', 'descricao' => 'Cadastrar, editar e excluir motoristas'],

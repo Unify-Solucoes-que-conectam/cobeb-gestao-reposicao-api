@@ -34,20 +34,19 @@ class Mapa extends Model
     ];
 
     /**
-     * Rota em andamento: designada hoje, com entrega hoje e ainda não encerrada.
-     * Toda rota é encerrada às 00h (comando "mapas:encerrar"); a checagem por data
-     * garante a regra mesmo que a rotina das 00h atrase.
+     * Rota em andamento: com motorista, entrega hoje e ainda não encerrada.
+     * O status segue a data de entrega: às 00h do dia seguinte a rota é encerrada
+     * (comando "mapas:encerrar"); a checagem por data garante a regra mesmo que a rotina atrase.
      */
     public function scopeAtivos(Builder $query): Builder
     {
         return $query
             ->whereNotNull('motorista_id')
             ->whereNull('encerrado_em')
-            ->where('designado_em', '>=', today())
             ->whereDate('data_entrega', today());
     }
 
-    /** Vincula o motorista ao mapa, (re)abrindo a rota no dia de hoje. */
+    /** Vincula o motorista ao mapa, (re)abrindo a rota. */
     public function designar(?string $motoristaId): void
     {
         $this->motorista_id = $motoristaId;
@@ -55,13 +54,34 @@ class Mapa extends Model
         $this->encerrado_em = null;
     }
 
-    /** nao_designado | em_andamento | encerrado */
-    public function getStatusAttribute(): string
+    /**
+     * Ajusta o encerramento conforme a data de entrega (usado ao editar o mapa):
+     * entrega já passou => encerrado; entrega hoje ou futura => rota reaberta.
+     */
+    public function sincronizarEncerramento(): void
     {
         $dataEntrega = substr((string) $this->data_entrega, 0, 10);
 
-        // entrega já passou: encerrado, com ou sem motorista
-        if ($this->encerrado_em || $dataEntrega < today()->toDateString()) {
+        if ($dataEntrega < today()->toDateString()) {
+            $this->encerrado_em ??= now();
+        } else {
+            $this->encerrado_em = null;
+        }
+    }
+
+    /**
+     * nao_designado | agendado | em_andamento | encerrado — calculado pela data de entrega:
+     * - entrega passou (ou rota encerrada): encerrado
+     * - sem motorista: nao_designado
+     * - entrega hoje: em_andamento
+     * - entrega futura: agendado
+     */
+    public function getStatusAttribute(): string
+    {
+        $dataEntrega = substr((string) $this->data_entrega, 0, 10);
+        $hoje = today()->toDateString();
+
+        if ($this->encerrado_em || $dataEntrega < $hoje) {
             return 'encerrado';
         }
 
@@ -69,9 +89,7 @@ class Mapa extends Model
             return 'nao_designado';
         }
 
-        $ativo = $this->designado_em?->gte(today()) && $dataEntrega === today()->toDateString();
-
-        return $ativo ? 'em_andamento' : 'encerrado';
+        return $dataEntrega === $hoje ? 'em_andamento' : 'agendado';
     }
 
     public function motorista()

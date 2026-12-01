@@ -13,7 +13,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
 use Tests\TestCase;
 
-/** Rotas (mapas) valem só no dia da designação e são encerradas às 00h. */
+/** O status das rotas (mapas) segue a data de entrega; são encerradas às 00h do dia seguinte. */
 class EncerramentoMapasTest extends TestCase
 {
     use RefreshDatabase;
@@ -108,34 +108,90 @@ class EncerramentoMapasTest extends TestCase
         $this->assertCount(0, $this->clientesDoMotorista($mapa));
     }
 
-    public function test_mapa_designado_ontem_para_hoje_nao_vale_mesmo_sem_a_rotina(): void
+    public function test_mapa_com_entrega_futura_fica_agendado_e_entra_em_andamento_no_dia(): void
     {
         // designado no dia 26 com entrega no dia 27
         $mapa = $this->importarMapa('27/11/2026');
+        $this->assertSame('agendado', $mapa->status);
         $this->assertNull($this->mapaDoMotorista()); // entrega não é hoje
 
-        // dia 27: a designação foi ontem, então a rota já está encerrada (mesmo sem rodar o comando)
+        // virada do dia: a rotina não encerra mapas com entrega hoje
+        Carbon::setTestNow(Carbon::parse('2026-11-27 00:00:00', 'America/Sao_Paulo'));
+        $this->artisan('mapas:encerrar')->assertSuccessful();
+
         Carbon::setTestNow(Carbon::parse('2026-11-27 08:00:00', 'America/Sao_Paulo'));
-        $this->assertNull($this->mapaDoMotorista());
-        $this->assertCount(0, $this->clientesDoMotorista($mapa));
+        $this->assertSame('em_andamento', $mapa->fresh()->status);
+        $this->assertSame($mapa->id, $this->mapaDoMotorista());
+        $this->assertCount(1, $this->clientesDoMotorista($mapa));
     }
 
-    public function test_designar_novamente_reabre_a_rota_no_dia(): void
+    private function admin(): Usuario
     {
-        $mapa = $this->importarMapa('27/11/2026');
+        $admin = Usuario::firstOrCreate(['cpf' => '99999999999'], ['nome' => 'Admin', 'senha' => 'x', 'role' => 'administrador']);
+        $admin->acesso_geral = true;
+        $admin->save();
+
+        return $admin->fresh();
+    }
+
+    private function editar(Mapa $mapa, array $dados)
+    {
+        return $this->actingAs($this->admin(), 'sanctum')->putJson("/mapas/{$mapa->id}", $dados + [
+            'filial_id'    => $mapa->filial_id,
+            'data_entrega' => substr((string) $mapa->data_entrega, 0, 10),
+            'placa'        => $mapa->placa,
+            'motorista_id' => $mapa->motorista_id,
+        ]);
+    }
+
+    public function test_editar_a_data_de_entrega_recalcula_o_status(): void
+    {
+        $mapa = $this->importarMapa('26/11/2026');
+        $this->assertSame('em_andamento', $mapa->status);
+
+        // entrega reagendada para amanhã: agendado e fora do app do motorista hoje
+        $this->editar($mapa, ['data_entrega' => '2026-11-27'])
+            ->assertOk()->assertJsonPath('data.status', 'agendado');
+        $this->assertNull($this->mapaDoMotorista());
+
+        // de volta para hoje: em andamento
+        $this->editar($mapa->fresh(), ['data_entrega' => '2026-11-26'])
+            ->assertOk()->assertJsonPath('data.status', 'em_andamento');
+        $this->assertSame($mapa->id, $this->mapaDoMotorista());
+    }
+
+    public function test_editar_reabre_mapa_encerrado_ao_reagendar(): void
+    {
+        $mapa = $this->importarMapa('26/11/2026');
 
         Carbon::setTestNow(Carbon::parse('2026-11-27 00:00:00', 'America/Sao_Paulo'));
         $this->artisan('mapas:encerrar')->assertSuccessful();
         $this->assertSame('encerrado', $mapa->fresh()->status);
 
         Carbon::setTestNow(Carbon::parse('2026-11-27 07:00:00', 'America/Sao_Paulo'));
-        $admin = Usuario::create(['nome' => 'Admin', 'cpf' => '99999999999', 'senha' => 'x', 'role' => 'monitoramento']);
-        $this->actingAs($admin, 'sanctum')
-            ->putJson("/mapas/{$mapa->id}/designar-motorista/{$this->motorista->id}")
-            ->assertOk()->assertJsonPath('data.status', 'em_andamento');
+        $this->editar($mapa->fresh(), ['data_entrega' => '2026-11-27', 'placa' => 'zzz9z99'])
+            ->assertOk()
+            ->assertJsonPath('data.status', 'em_andamento')
+            ->assertJsonPath('data.placa', 'ZZZ9Z99');
 
         $this->assertSame($mapa->id, $this->mapaDoMotorista());
-        $this->assertCount(1, $this->clientesDoMotorista($mapa));
+    }
+
+    public function test_editar_valida_data_passada_e_motorista_de_outra_filial(): void
+    {
+        $mapa = $this->importarMapa('26/11/2026');
+
+        $this->editar($mapa, ['data_entrega' => '2026-11-25'])->assertStatus(422);
+
+        $outra = Filial::create(['codigo' => '2', 'descricao' => 'PM']);
+        // trocar a filial mantendo o motorista da filial antiga não é permitido
+        $this->editar($mapa, ['filial_id' => $outra->id])->assertStatus(422);
+
+        // trocando a filial sem motorista: clientes da filial antiga são desvinculados
+        $this->editar($mapa, ['filial_id' => $outra->id, 'motorista_id' => null])
+            ->assertOk()
+            ->assertJsonPath('data.status', 'nao_designado')
+            ->assertJsonCount(0, 'data.clientes');
     }
 
     public function test_mapa_sem_motorista_com_entrega_vencida_fica_encerrado(): void
