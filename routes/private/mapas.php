@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\MapasController;
 
 Route::get('', [MapasController::class, 'index']);
+Route::post('', [MapasController::class, 'store'])->middleware('can:mapas.cadastrar');
 Route::get('/{mapa}', [MapasController::class, 'show']);
 
 Route::get('/{id}/clientes', [MapasController::class, 'clientes']);

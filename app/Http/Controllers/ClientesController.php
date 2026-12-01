@@ -23,13 +23,21 @@ class ClientesController extends Controller
             $search = $request->input('search');
             $query->where(function ($query) use ($search) {
                 $query->where('codigo', 'like', '%' . $search . '%')
-                    ->orWhere('nome_fantasia', 'like', '%' . $search . '%');
+                    ->orWhere('nome_fantasia', 'like', '%' . $search . '%')
+                    ->orWhere('razao_social', 'like', '%' . $search . '%');
             });
         }
 
         // filtrar por filial (revenda)
         // no tenant "Geral" usa o filtro da tela; numa filial, sempre a filial conectada
         Tenant::atual()->restringir($query, 'filial_id', $request->input('filial', $request->input('filial_id')));
+
+        // paginado quando a tela envia "per_page" (listas com milhares de clientes)
+        if ($request->filled('per_page')) {
+            $query->with(['categoria', 'filial', 'contatos'])->orderBy('nome_fantasia')->orderBy('id');
+
+            return static::paginarOuListar($request, $query, fn ($cliente) => new ClienteResource($cliente), 'Consulta de clientes realizada com sucesso.');
+        }
 
         // limite opcional (usado pelas buscas de seleção)
         if ($request->filled('limit')) {
@@ -118,18 +126,15 @@ class ClientesController extends Controller
                 ->groupBy('produto_nota_fiscal_id')
                 ->map(fn($itens) => $itens->sum('quantidade_avariada'));
 
-            // Abate o total avariado da quantidade disponível do produto na nota
+            // Informa o total já avariado hoje (sempre em UN).
+            // A quantidade da nota NÃO é abatida: ela está na unidade da nota (CX, DZ, PCT...)
+            // e a avaria é em unidades, então subtrair uma da outra misturaria as unidades.
             if ($totaisAvariados->isNotEmpty()) {
                 foreach ($notasFiscais as $notaFiscal) {
                     foreach ($notaFiscal->produtos as $produtoNota) {
                         // $produtoNota->id é a PK da tabela 'produto_nota_fiscal'
                         if ($totaisAvariados->has($produtoNota->id)) {
-                            $qtdAvariada = $totaisAvariados->get($produtoNota->id);
-
-                            // Subtrai a quantidade avariada e garante que não fique negativa
-                            $produtoNota->quantidade = max(0, $produtoNota->quantidade - $qtdAvariada);
-                            // adiciona uma propriedade para indicar a quantidade avariada
-                            $produtoNota['quantidade_avariada'] = $qtdAvariada;
+                            $produtoNota['quantidade_avariada'] = (int) $totaisAvariados->get($produtoNota->id);
                         }
                     }
                 }

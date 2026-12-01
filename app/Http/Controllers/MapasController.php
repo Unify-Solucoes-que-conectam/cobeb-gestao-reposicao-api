@@ -49,6 +49,97 @@ class MapasController extends Controller
         }
     }
 
+    /**
+     * Cadastro manual de mapa (rota), sem depender da importação.
+     * Mesmas regras da importação: código único por filial, motorista e clientes da mesma filial.
+     * Se o motorista for informado, a designação vale somente hoje (como na tela de designar).
+     */
+    public function store(Request $request)
+    {
+        $tenant = Tenant::atual();
+
+        // numa filial, o mapa sempre é da filial conectada
+        if (!$tenant->geral && $tenant->id()) {
+            $request->merge(['filial_id' => $tenant->id()]);
+        }
+
+        $dados = $request->validate([
+            'codigo'        => ['required', 'string', 'max:50'],
+            'filial_id'     => ['required', 'string', 'exists:filiais,id'],
+            'data_entrega'  => ['required', 'date', 'after_or_equal:today'],
+            'placa'         => ['required', 'string', 'max:10'],
+            'motorista_id'  => ['nullable', 'string', 'exists:motoristas,id'],
+            'clientes'      => ['nullable', 'array'],
+            'clientes.*'    => ['string', 'distinct', 'exists:clientes,id'],
+        ], [
+            'codigo.required'             => 'Informe o código do mapa.',
+            'filial_id.required'          => 'Informe a filial do mapa.',
+            'filial_id.exists'            => 'Filial não encontrada.',
+            'data_entrega.required'       => 'Informe a data de entrega.',
+            'data_entrega.after_or_equal' => 'A data de entrega não pode ser anterior a hoje.',
+            'placa.required'              => 'Informe a placa do veículo.',
+            'motorista_id.exists'         => 'Motorista não encontrado.',
+            'clientes.*.exists'           => 'Cliente não encontrado.',
+        ]);
+
+        $codigo = trim($dados['codigo']);
+        $filialId = $dados['filial_id'];
+        $clienteIds = $dados['clientes'] ?? [];
+
+        if (Mapa::where('codigo', $codigo)->where('filial_id', $filialId)->exists()) {
+            return response()->json(['success' => false, 'message' => "Já existe um mapa com o código {$codigo} nesta filial."], 422);
+        }
+
+        if (!empty($dados['motorista_id'])) {
+            $motorista = Motorista::find($dados['motorista_id']);
+            if ($motorista->filial_id !== $filialId) {
+                return response()->json(['success' => false, 'message' => 'O motorista não pertence à filial do mapa.'], 422);
+            }
+            if ($motorista->status !== 'ativo') {
+                return response()->json(['success' => false, 'message' => 'Apenas motoristas ativos podem ser designados.'], 422);
+            }
+            if (!$request->user()->can('mapas.designar_motorista')) {
+                return response()->json(['success' => false, 'message' => 'Seu grupo não tem permissão para designar motoristas.'], 403);
+            }
+        }
+
+        if ($clienteIds && Cliente::whereIn('id', $clienteIds)->whereNotNull('filial_id')->where('filial_id', '!=', $filialId)->exists()) {
+            return response()->json(['success' => false, 'message' => 'Há clientes que não pertencem à filial do mapa.'], 422);
+        }
+
+        try {
+            $mapa = DB::transaction(function () use ($dados, $codigo, $filialId, $clienteIds) {
+                $mapa = new Mapa([
+                    'codigo'       => $codigo,
+                    'filial_id'    => $filialId,
+                    'data_entrega' => $dados['data_entrega'],
+                    'placa'        => mb_strtoupper(trim($dados['placa'])),
+                ]);
+                // a designação (se houver) vale somente hoje: às 00h a rota é encerrada
+                $mapa->designar($dados['motorista_id'] ?? null);
+                $mapa->save();
+
+                foreach ($clienteIds as $clienteId) {
+                    ClientesMapa::firstOrCreate(['mapa_id' => $mapa->id, 'cliente_id' => $clienteId]);
+                }
+
+                return $mapa;
+            });
+
+            return response()->json([
+                'success' => true,
+                'message' => "Mapa {$mapa->codigo} cadastrado com sucesso.",
+                'data'    => new MapaResource($mapa->load(['clientes.cliente', 'motorista', 'filial'])),
+            ], 201);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Erro ao cadastrar o mapa.',
+                'error'   => $e->getMessage()
+            ], 500);
+        }
+    }
+
     public function show(Mapa $mapa)
     {
         try {

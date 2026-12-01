@@ -21,6 +21,12 @@ class AvariaResource extends JsonResource
             'aprovador' => new UsuarioResource($this->whenLoaded('aprovador')),
             'data_aprovacao' => $this->data_aprovacao,
             'motivo_reprovacao' => $this->motivo_reprovacao,
+            // preenchidos quando a avaria foi registrada pelo painel em nome do motorista
+            'observacao' => $this->observacao,
+            'registrado_por' => $this->whenLoaded('registradoPor', fn () => $this->registradoPor ? [
+                'id' => $this->registradoPor->id,
+                'nome' => $this->registradoPor->nome,
+            ] : null),
             'whatsapp_notification_status' => $this->whatsapp_notification_status,
             'whatsapp_notification_phone' => $this->whatsapp_notification_phone,
             'whatsapp_notification_error' => $this->whatsapp_notification_error,

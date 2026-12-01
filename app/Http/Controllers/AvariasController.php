@@ -9,8 +9,10 @@ use App\Http\Resources\ItemAvariaResource;
 use App\Jobs\ProcessarRelatorioAvariaJob;
 use App\Models\AnexosAvaria;
 use App\Models\Avaria;
+use App\Models\Cliente;
 use App\Models\ClienteTelefones;
 use App\Models\ItemAvaria;
+use App\Models\Motorista;
 use App\Models\ProdutoNotaFiscal;
 use App\Services\AvariaWhatsAppNotificationService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -69,6 +71,7 @@ class AvariasController extends Controller
                 'motorista.cluster',
                 'motorista.filial',
                 'aprovador',
+                'registradoPor',
                 'anexos',
                 'itens.produtoNotaFiscal.produto',
                 'itens.produtoNotaFiscal.notaFiscal',
@@ -151,90 +154,10 @@ class AvariasController extends Controller
                     }
 
                     // 4. Processa os itens desta Nota Fiscal
-                    foreach ($produtosDaNota as $prodReq) {
-                        $referencia = ProdutoNotaFiscal::lockForUpdate()->findOrFail($prodReq['produto_id']);
-                        $componentes = ProdutoNotaFiscal::where('nota_fiscal_id', $referencia->nota_fiscal_id)
-                            ->where('produto_id', $referencia->produto_id)
-                            ->orderBy('created_at')->orderBy('id')->lockForUpdate()->get();
-                        $componentIds = $componentes->pluck('id');
-
-                        // Mantém a mesma janela de disponibilidade já usada na consulta
-                        // de notas, mas aplica o limite ao conjunto inteiro do combo.
-                        $consumido = ItemAvaria::whereIn('produto_nota_fiscal_id', $componentIds)
-                            ->whereHas('avaria', fn ($query) => $query
-                                ->where('cliente_id', $validated['cliente_id'])
-                                ->whereDate('created_at', now()->toDateString()))
-                            ->selectRaw('produto_nota_fiscal_id, SUM(quantidade_avariada) as total')
-                            ->groupBy('produto_nota_fiscal_id')->pluck('total', 'produto_nota_fiscal_id');
-
-                        // A quantidade informada pelo motorista NÃO é limitada pela nota fiscal.
-                        // Distribui primeiro pela capacidade de cada componente (combo) e o excedente
-                        // vai para o último componente, garantindo que nada seja descartado.
-                        $restante = (int) $prodReq['quantidade'];
-                        $ultimoIndice = $componentes->count() - 1;
-                        foreach ($componentes->values() as $indice => $componente) {
-                            if ($restante <= 0) break;
-                            $capacidade = max(0, (int) $componente->quantidade - (int) ($consumido[$componente->id] ?? 0));
-                            $quantidade = $indice === $ultimoIndice ? $restante : min($restante, $capacidade);
-                            if ($quantidade <= 0) continue;
-
-                            $itemExistente = $avaria->itens()
-                                ->where('produto_nota_fiscal_id', $componente->id)
-                                ->where('tipo_avaria_id', $prodReq['tipo_avaria_id'])->first();
-                            if ($itemExistente) {
-                                $itemExistente->quantidade_avariada += $quantidade;
-                                $itemExistente->save();
-                            } else {
-                                $avaria->itens()->create([
-                                    'produto_nota_fiscal_id' => $componente->id,
-                                    'tipo_avaria_id' => $prodReq['tipo_avaria_id'],
-                                    'quantidade_avariada' => $quantidade,
-                                ]);
-                            }
-                            $restante -= $quantidade;
-                        }
-                    }
+                    $this->registrarItens($avaria, $produtosDaNota, $validated['cliente_id']);
 
                     // 5. Salva os Anexos vinculados à Avaria (seja ela nova ou existente)
-                    if ($request->has('anexos')) {
-                        foreach ($request->anexos as $anexo) {
-                            $nomeOriginal = $anexo['nome'] ?? 'anexo_sem_nome.jpg';
-                            $base64Anexo = $anexo['base64'];
-
-                            $extensaoReal = 'jpg';
-
-                            if (preg_match('/^data:image\/([a-zA-Z0-9]+);base64,/', $base64Anexo, $type)) {
-                                $extensaoReal = strtolower($type[1]);
-                            }
-                            else {
-                                $extensaoReal = pathinfo($nomeOriginal, PATHINFO_EXTENSION) ?: 'jpg';
-                            }
-
-                            if (strpos($base64Anexo, ',') !== false) {
-                                $base64Anexo = explode(',', $base64Anexo)[1];
-                            }
-
-                            $base64Anexo = str_replace(' ', '+', $base64Anexo);
-                            $anexoDecodificado = base64_decode($base64Anexo);
-
-                            if ($anexoDecodificado === false) {
-                                continue;
-                            }
-
-                            $nomeSemExtensao = pathinfo($nomeOriginal, PATHINFO_FILENAME);
-                            $nomeLimpo = Str::slug($nomeSemExtensao);
-
-                            $nomeArquivo = uniqid() . '_' . $nomeLimpo . '.' . $extensaoReal;
-                            $caminhoAnexo = 'anexos_avarias/' . $nomeArquivo;
-
-                            Storage::disk('public')->put($caminhoAnexo, $anexoDecodificado);
-
-                            AnexosAvaria::create([
-                                'avaria_id' => $avaria->id,
-                                'path' => $caminhoAnexo,
-                            ]);
-                        }
-                    }
+                    $this->salvarAnexos($avaria, $request->input('anexos') ?? []);
 
                     $avariasProcessadas[] = $avaria;
                 }
@@ -256,6 +179,256 @@ class AvariasController extends Controller
                 'error' => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * Registro de avaria pelo painel, em nome do motorista (celular descarregado, problema no app...).
+     *
+     * - A avaria continua vinculada ao motorista (motorista_id), como se ele mesmo tivesse registrado.
+     * - Fica gravado quem registrou (registrado_por_id) e uma observação "Registrada pelo painel por X".
+     * - Não reaproveita avarias pendentes do app: cria uma avaria nova e já envia para aprovação.
+     * - Quantidades SEMPRE em unidades (UN), independente da unidade do produto na nota.
+     */
+    public function storePainel(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            ...Avaria::createRules(),
+            'anexos.*.base64' => ['required', 'string', 'max:' . (15 * 1024 * 1024)],
+            'observacao' => ['nullable', 'string', 'max:1000'],
+        ], [
+            ...Avaria::messages(),
+            'observacao.max' => 'A observação deve ter no máximo 1000 caracteres.',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => $validator->errors()->first(),
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $validated = $validator->validated();
+        $usuario = $request->user();
+        $motorista = Motorista::with('usuario')->findOrFail($validated['motorista_id']);
+        $cliente = Cliente::findOrFail($validated['cliente_id']);
+
+        // numa filial, só é possível registrar para motoristas da filial conectada
+        $tenant = Tenant::atual();
+        if (!$tenant->geral && $motorista->filial_id !== $tenant->id()) {
+            return response()->json(['success' => false, 'message' => 'O motorista não pertence à filial conectada.'], 403);
+        }
+        if ($cliente->filial_id && $motorista->filial_id && $cliente->filial_id !== $motorista->filial_id) {
+            return response()->json(['success' => false, 'message' => 'O cliente não pertence à filial do motorista.'], 422);
+        }
+
+        $produtosNota = ProdutoNotaFiscal::with('notaFiscal')->whereIn('id', collect($validated['produtos'])->pluck('produto_id'))->get();
+        if ($produtosNota->pluck('nota_fiscal_id')->unique()->count() !== 1) {
+            return response()->json(['success' => false, 'message' => 'Registre os produtos de uma nota fiscal por vez.'], 422);
+        }
+        if ($produtosNota->first()->notaFiscal?->cliente_id !== $cliente->id) {
+            return response()->json(['success' => false, 'message' => 'A nota fiscal informada não pertence ao cliente.'], 422);
+        }
+
+        $observacao = sprintf(
+            'Avaria registrada pelo painel por %s em %s, em nome do motorista %s.',
+            $usuario->nome,
+            now()->format('d/m/Y H:i'),
+            $motorista->usuario?->nome ?? "código {$motorista->codigo}",
+        );
+        if (filled($validated['observacao'] ?? null)) {
+            $observacao .= ' Observação: ' . trim($validated['observacao']);
+        }
+
+        try {
+            $avaria = DB::transaction(function () use ($validated, $usuario, $observacao) {
+                $avaria = Avaria::create([
+                    'cliente_id' => $validated['cliente_id'],
+                    'motorista_id' => $validated['motorista_id'],
+                    'registrado_por_id' => $usuario->id,
+                    'observacao' => $observacao,
+                    'status' => 'aguardando_aprovacao',
+                    'data_emissao' => now(),
+                ]);
+
+                $this->registrarItens($avaria, $validated['produtos'], $validated['cliente_id']);
+                $this->salvarAnexos($avaria, $validated['anexos'] ?? []);
+
+                return $avaria;
+            });
+        }
+        catch (\Exception $e) {
+            Log::error('Erro ao registrar avaria pelo painel: ' . $e->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Ocorreu um erro ao registrar a avaria.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+
+        // mesmo fluxo do motorista ao enviar para aprovação (notificação + relatório ao cliente)
+        $relatorioEnviado = $this->notificarEnvioParaAprovacao($avaria);
+
+        return response()->json([
+            'success' => true,
+            'message' => $relatorioEnviado
+                ? "Avaria #{$avaria->id} registrada e enviada para aprovação."
+                : "Avaria #{$avaria->id} registrada e enviada para aprovação, mas o relatório não foi enviado ao cliente: contato de WhatsApp não cadastrado.",
+            'data' => new AvariaResource($avaria->fresh(['cliente', 'motorista', 'registradoPor', 'itens.produtoNotaFiscal.produto', 'itens.tipoAvaria'])),
+        ], 201);
+    }
+
+    /**
+     * Grava os itens de uma nota fiscal na avaria.
+     * A quantidade é SEMPRE em unidades (UN) e não é limitada pela quantidade da nota.
+     *
+     * @param  array<int, array{produto_id: string, tipo_avaria_id: string, quantidade: int|string}>  $produtosDaNota
+     */
+    private function registrarItens(Avaria $avaria, array $produtosDaNota, string $clienteId): void
+    {
+        foreach ($produtosDaNota as $prodReq) {
+            $referencia = ProdutoNotaFiscal::lockForUpdate()->findOrFail($prodReq['produto_id']);
+            $componentes = ProdutoNotaFiscal::where('nota_fiscal_id', $referencia->nota_fiscal_id)
+                ->where('produto_id', $referencia->produto_id)
+                ->orderBy('created_at')->orderBy('id')->lockForUpdate()->get();
+            $componentIds = $componentes->pluck('id');
+
+            // Mantém a mesma janela de disponibilidade já usada na consulta
+            // de notas, mas aplica o limite ao conjunto inteiro do combo.
+            $consumido = ItemAvaria::whereIn('produto_nota_fiscal_id', $componentIds)
+                ->whereHas('avaria', fn ($query) => $query
+                    ->where('cliente_id', $clienteId)
+                    ->whereDate('created_at', now()->toDateString()))
+                ->selectRaw('produto_nota_fiscal_id, SUM(quantidade_avariada) as total')
+                ->groupBy('produto_nota_fiscal_id')->pluck('total', 'produto_nota_fiscal_id');
+
+            // A quantidade informada NÃO é limitada pela nota fiscal.
+            // Distribui primeiro pela capacidade de cada componente (combo) e o excedente
+            // vai para o último componente, garantindo que nada seja descartado.
+            $restante = (int) $prodReq['quantidade'];
+            $ultimoIndice = $componentes->count() - 1;
+            foreach ($componentes->values() as $indice => $componente) {
+                if ($restante <= 0) break;
+                $capacidade = max(0, (int) $componente->quantidade - (int) ($consumido[$componente->id] ?? 0));
+                $quantidade = $indice === $ultimoIndice ? $restante : min($restante, $capacidade);
+                if ($quantidade <= 0) continue;
+
+                $itemExistente = $avaria->itens()
+                    ->where('produto_nota_fiscal_id', $componente->id)
+                    ->where('tipo_avaria_id', $prodReq['tipo_avaria_id'])->first();
+                if ($itemExistente) {
+                    $itemExistente->quantidade_avariada += $quantidade;
+                    $itemExistente->save();
+                } else {
+                    $avaria->itens()->create([
+                        'produto_nota_fiscal_id' => $componente->id,
+                        'tipo_avaria_id' => $prodReq['tipo_avaria_id'],
+                        'quantidade_avariada' => $quantidade,
+                    ]);
+                }
+                $restante -= $quantidade;
+            }
+        }
+    }
+
+    /**
+     * Salva as fotos (base64) vinculadas à avaria.
+     *
+     * @param  array<int, array{nome?: string, base64: string}>  $anexos
+     */
+    private function salvarAnexos(Avaria $avaria, array $anexos): void
+    {
+        foreach ($anexos as $anexo) {
+            $nomeOriginal = $anexo['nome'] ?? 'anexo_sem_nome.jpg';
+            $base64Anexo = $anexo['base64'];
+
+            if (preg_match('/^data:image\/([a-zA-Z0-9]+);base64,/', $base64Anexo, $type)) {
+                $extensaoReal = strtolower($type[1]);
+            }
+            else {
+                $extensaoReal = pathinfo($nomeOriginal, PATHINFO_EXTENSION) ?: 'jpg';
+            }
+
+            if (strpos($base64Anexo, ',') !== false) {
+                $base64Anexo = explode(',', $base64Anexo)[1];
+            }
+
+            $base64Anexo = str_replace(' ', '+', $base64Anexo);
+            $anexoDecodificado = base64_decode($base64Anexo);
+
+            if ($anexoDecodificado === false) {
+                continue;
+            }
+
+            $nomeSemExtensao = pathinfo($nomeOriginal, PATHINFO_FILENAME);
+            $nomeLimpo = Str::slug($nomeSemExtensao);
+
+            $nomeArquivo = uniqid() . '_' . $nomeLimpo . '.' . $extensaoReal;
+            $caminhoAnexo = 'anexos_avarias/' . $nomeArquivo;
+
+            Storage::disk('public')->put($caminhoAnexo, $anexoDecodificado);
+
+            AnexosAvaria::create([
+                'avaria_id' => $avaria->id,
+                'path' => $caminhoAnexo,
+            ]);
+        }
+    }
+
+    /**
+     * Efeitos do envio para aprovação: notifica o painel e envia o relatório (PDF) ao cliente via WhatsApp.
+     * Retorna false quando o cliente não tem contato de WhatsApp (relatório não enviado).
+     */
+    private function notificarEnvioParaAprovacao(Avaria $avaria): bool
+    {
+        event(new GlobalEvent([
+            'titulo' => 'Nova avaria registrada',
+            'mensagem' => 'Uma nova avaria foi registrada/atualizada para o cliente: ' . $avaria->cliente->nome_fantasia,
+            'tipo' => 'info',
+            'data_envio' => now(),
+            'lida' => false,
+            'link' => null,
+        ]));
+
+        $avarias = Avaria::where('cliente_id', $avaria->cliente_id)->where('data_emissao', $avaria->data_emissao)->get();
+
+        $avariaPrincipal = $avarias->first()->load([
+            'itens.produtoNotaFiscal.notaFiscal',
+            'itens.tipoAvaria',
+            'cliente',
+            'cliente.contatos',
+        ]);
+
+        $clienteModel = $avariaPrincipal->cliente;
+        $enderecoCompleto = $clienteModel->endereco . ', ' . $clienteModel->bairro . ', ' . $clienteModel->cidade . ' - ' . $clienteModel->uf . ', CEP: ' . $clienteModel->cep;
+        $contatoCliente = $clienteModel->contatos->where('isWhatsapp', true)->first() ?? null;
+
+        if (!$contatoCliente) {
+            return false;
+        }
+
+        $tipoDocumento = Str::length($clienteModel->documento ?? '') === 11 ? 'cpf' : 'cnpj';
+
+        $cliente = (object) [
+            'nome' => $clienteModel->razao_social ?? $clienteModel->nome_fantasia ?? 'Cliente',
+            $tipoDocumento => $clienteModel->documento ?? '',
+            'endereco' => $enderecoCompleto ?? 'Endereço não cadastrado',
+            'telefone' => $contatoCliente->numero ?? 'N/A',
+        ];
+
+        $protocolo = 'AVR-' . $avariaPrincipal->id;
+
+        // Dispara o Job para processar o PDF e o WhatsApp em segundo plano
+        ProcessarRelatorioAvariaJob::dispatch(
+            $avarias,
+            $cliente,
+            $contatoCliente,
+            $protocolo,
+            $avaria->motorista->filial_id,
+        );
+
+        return true;
     }
 
     /**
@@ -364,55 +537,11 @@ class AvariasController extends Controller
             }
             $avaria->save();
 
-            if ($request->status === 'aguardando_aprovacao') {
-                event(new GlobalEvent([
-                    'titulo' => 'Nova avaria registrada',
-                    'mensagem' => 'Uma nova avaria foi registrada/atualizada para o cliente: ' . $avaria->cliente->nome_fantasia,
-                    'tipo' => 'info',
-                    'data_envio' => now(),
-                    'lida' => false,
-                    'link' => null,
-                ]));
-
-                $avarias = Avaria::where('cliente_id', $avaria->cliente_id)->where('data_emissao', $avaria->data_emissao)->get();
-
-                $avariaPrincipal = $avarias->first()->load([
-                    'itens.produtoNotaFiscal.notaFiscal',
-                    'itens.tipoAvaria',
-                    'cliente',
-                    'cliente.contatos',
-                ]);
-
-                $clienteModel = $avariaPrincipal->cliente;
-                $enderecoCompleto = $clienteModel->endereco . ', ' . $clienteModel->bairro . ', ' . $clienteModel->cidade . ' - ' . $clienteModel->uf . ', CEP: ' . $clienteModel->cep;
-                $contatoCliente = $clienteModel->contatos->where('isWhatsapp', true)->first() ?? null;
-
-                if (!$contatoCliente) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Avaria registrada/atualizada, mas não foi possível enviar relatório via WhatsApp. Contato do cliente não cadastrado.',
-                    ], 404);
-                }
-
-                $tipoDocumento = Str::length($clienteModel->documento ?? '') === 11 ? 'cpf' : 'cnpj';
-
-                $cliente = (object) [
-                    'nome' => $clienteModel->razao_social ?? $clienteModel->nome_fantasia ?? 'Cliente',
-                    $tipoDocumento => $clienteModel->documento ?? '',
-                    'endereco' => $enderecoCompleto ?? 'Endereço não cadastrado',
-                    'telefone' => $contatoCliente->numero ?? 'N/A',
-                ];
-
-                $protocolo = 'AVR-' . $avariaPrincipal->id;
-
-                // Dispara o Job para processar o PDF e o WhatsApp em segundo plano
-                ProcessarRelatorioAvariaJob::dispatch(
-                    $avarias,
-                    $cliente,
-                    $contatoCliente,
-                    $protocolo,
-                    $avaria->motorista->filial_id,
-                );
+            if ($request->status === 'aguardando_aprovacao' && !$this->notificarEnvioParaAprovacao($avaria)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Avaria registrada/atualizada, mas não foi possível enviar relatório via WhatsApp. Contato do cliente não cadastrado.',
+                ], 404);
             }
 
             $clientePhone = $avaria->cliente->contatos
