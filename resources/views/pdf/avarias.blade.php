@@ -207,7 +207,7 @@
                 <tr>
                     <th width="15%">Código</th>
                     <th width="45%">Descrição do Produto</th>
-                    <th width="15%">Qtd.</th>
+                    <th width="15%">Qtd. (UN)</th>
                     <th width="25%">Motivo da Avaria</th>
                 </tr>
             </thead>
@@ -216,7 +216,7 @@
                 <tr>
                     <td>{{ $item->produtoNotaFiscal->produto->codigo ?? 'N/A' }}</td>
                     <td>{{ $item->produtoNotaFiscal->produto->descricao ?? 'N/A' }}</td>
-                    <td>{{ $item->quantidade_avariada }}</td>
+                    <td>{{ $item->quantidade_avariada }} UN</td>
                     <td>{{ $item->tipoAvaria->descricao ?? 'N/A' }}</td>
                 </tr>
                 @if(!empty($item->observacao_troca))

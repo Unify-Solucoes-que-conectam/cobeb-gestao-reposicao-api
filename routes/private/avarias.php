@@ -13,6 +13,9 @@ Route::middleware('can:avarias.registrar')->group(function () {
     Route::delete('/{id}', [AvariasController::class, 'destroy']);
 });
 
+// painel: registro em nome do motorista (app indisponível); já envia para aprovação
+Route::post('/painel', [AvariasController::class, 'storePainel'])->middleware('can:avarias.registrar_painel');
+
 // a ação exigida depende do status (enviar para aprovação x aprovar/reprovar): verificada no controller
 Route::put('/{id}/status', [AvariasController::class, 'updateStatus']);
 

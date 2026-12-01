@@ -17,11 +17,13 @@ class Avaria extends Model
     protected $fillable = [
         'cliente_id',
         'motorista_id',
+        'registrado_por_id',
         'status',
         'data_emissao',
         'aprovador_id',
         'data_aprovacao',
         'motivo_reprovacao',
+        'observacao',
         'whatsapp_notification_status',
         'whatsapp_notification_phone',
         'whatsapp_notification_error',
@@ -94,6 +96,12 @@ class Avaria extends Model
     public function motorista()
     {
         return $this->belongsTo(Motorista::class, 'motorista_id');
+    }
+
+    /** Usuário do painel que registrou a avaria em nome do motorista (null = registrada pelo app). */
+    public function registradoPor()
+    {
+        return $this->belongsTo(Usuario::class, 'registrado_por_id');
     }
 
     public function aprovador()
