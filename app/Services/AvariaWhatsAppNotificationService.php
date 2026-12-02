@@ -52,7 +52,7 @@ class AvariaWhatsAppNotificationService
     {
         $avarias = Avaria::query()
             ->where('cliente_id', $avaria->cliente_id)
-            ->where('data_emissao', $avaria->data_emissao)
+            ->whereDate('data_emissao', \Illuminate\Support\Carbon::parse($avaria->data_emissao)->toDateString())
             ->with([
                 'itens.produtoNotaFiscal.notaFiscal',
                 'itens.tipoAvaria',
