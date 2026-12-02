@@ -18,6 +18,7 @@ use App\Services\AvariaWhatsAppNotificationService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -149,7 +150,7 @@ class AvariasController extends Controller
                         $avaria = Avaria::create([
                             ...$validated,
                             'status' => 'pendente',
-                            'data_emissao' => now(),
+                            'data_emissao' => today()->toDateString(),
                         ]);
                     }
 
@@ -248,7 +249,7 @@ class AvariasController extends Controller
                     'registrado_por_id' => $usuario->id,
                     'observacao' => $observacao,
                     'status' => 'aguardando_aprovacao',
-                    'data_emissao' => now(),
+                    'data_emissao' => today()->toDateString(),
                 ]);
 
                 $this->registrarItens($avaria, $validated['produtos'], $validated['cliente_id']);
@@ -267,8 +268,16 @@ class AvariasController extends Controller
             ], 500);
         }
 
-        // mesmo fluxo do motorista ao enviar para aprovação (notificação + relatório ao cliente)
-        $relatorioEnviado = $this->notificarEnvioParaAprovacao($avaria);
+        // mesmo fluxo do motorista ao enviar para aprovação (notificação + relatório ao cliente).
+        // A avaria já foi gravada: uma falha aqui não pode virar erro 500, senão o usuário
+        // tenta de novo e a avaria é registrada em duplicidade.
+        try {
+            $relatorioEnviado = $this->notificarEnvioParaAprovacao($avaria->fresh());
+        }
+        catch (\Throwable $e) {
+            Log::error('Avaria registrada pelo painel, mas falhou ao notificar/enviar o relatório: ' . $e->getMessage(), ['avaria_id' => $avaria->id]);
+            $relatorioEnviado = false;
+        }
 
         return response()->json([
             'success' => true,
@@ -391,7 +400,13 @@ class AvariasController extends Controller
             'link' => null,
         ]));
 
-        $avarias = Avaria::where('cliente_id', $avaria->cliente_id)->where('data_emissao', $avaria->data_emissao)->get();
+        // data_emissao é uma coluna "date": compara só a data (o valor em memória pode ter hora)
+        $avarias = Avaria::where('cliente_id', $avaria->cliente_id)
+            ->whereDate('data_emissao', Carbon::parse($avaria->data_emissao)->toDateString())
+            ->get();
+        if ($avarias->isEmpty()) {
+            $avarias = collect([$avaria]);
+        }
 
         $avariaPrincipal = $avarias->first()->load([
             'itens.produtoNotaFiscal.notaFiscal',
