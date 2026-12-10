@@ -9,6 +9,7 @@ use App\Models\NotaFiscal;
 use App\Models\ProdutoNotaFiscal;
 use App\Models\Produto;
 use App\Models\Troca;
+use App\Support\Quantidade;
 use App\Support\UnidadeMedida;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -91,11 +92,7 @@ class ImportTrocaService
         $operation = trim((string) $row['operacao']);
         $base = ['troca_id' => null, 'correcoes' => 0, 'data' => $date,
             'item_id' => $snapshot['item']->id, 'operacao' => $operation];
-        $raw = trim((string) ($row['quantidade'] ?? ''));
-        if (!preg_match('/^\d+$/', $raw) || (float) $raw < 1 || (float) $raw > 2147483647) {
-            throw new \RuntimeException('A quantidade deve ser um número inteiro positivo.');
-        }
-        $quantity = (int) $raw;
+        $quantity = Quantidade::parseInteiroPositivo($row['quantidade'] ?? '');
         $reason = trim((string) ($row['motivo_parcial'] ?? ''));
         if (mb_strlen($reason) > 1000) throw new \RuntimeException('O motivo deve ter no máximo 1000 caracteres.');
         $other = (int) $snapshot['trades']->sum('quantidade') + $delta;
@@ -162,10 +159,7 @@ class ImportTrocaService
                 if (trim((string) ($row['nota_fiscal'] ?? '')) === '') {
                     throw new \RuntimeException('Informe uma nota fiscal válida.');
                 }
-                $raw = trim((string) ($row['quantidade'] ?? ''));
-                if (!preg_match('/^\d+$/', $raw) || (int) $raw < 1) {
-                    throw new \RuntimeException('A quantidade deve ser um número inteiro positivo.');
-                }
+                Quantidade::parseInteiroPositivo($row['quantidade'] ?? '');
                 $this->date((string) ($row['dt_operacao'] ?? ''));
                 UnidadeMedida::validate($row['unidade_medida'] ?? '');
 

@@ -20,6 +20,7 @@ use App\Models\TipoMarca;
 use App\Models\Troca;
 use App\Models\Usuario;
 use App\Services\ImportTrocaService;
+use App\Support\Quantidade;
 use App\Support\UnidadeMedida;
 use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
@@ -486,7 +487,7 @@ class GenericImport
             $produtoId = $this->resolveFk(Produto::class, 'codigo', trim((string) ($data['produto'] ?? '')));
             $raw = trim((string) ($data['quantidade'] ?? ''));
             if (!$clienteId || !$produtoId || $numero === '') throw new \RuntimeException('Informe cliente, nota e produto válidos.');
-            if (!preg_match('/^\d+$/', $raw) || (float) $raw < 1 || (float) $raw > 2147483647) throw new \RuntimeException('Quantidade de entrada deve ser inteira e positiva.');
+            $quantidade = Quantidade::parseInteiroPositivo($raw, 'Quantidade de entrada deve ser inteira e positiva.');
             $unidadeMedida = UnidadeMedida::validate($data['unidade_medida'] ?? '');
             // O número da nota é único por filial (revenda): busca na filial do cliente.
             $nota = NotaFiscal::numeroNaFilial($numero, $cliente->filial_id)->lockForUpdate()->first();
@@ -496,7 +497,7 @@ class GenericImport
             // Cada linha é um componente independente da nota, inclusive quando
             // possui o mesmo produto de uma linha anterior (combos promocionais).
             $item = new ProdutoNotaFiscal(['nota_fiscal_id' => $nota->id, 'produto_id' => $produtoId]);
-            $item->fill(['quantidade' => (int) $raw, 'unidade_medida' => $unidadeMedida, 'operacao' => $operacao, 'data_operacao' => $this->toDate($data['dt_operacao'] ?? ''),
+            $item->fill(['quantidade' => $quantidade, 'unidade_medida' => $unidadeMedida, 'operacao' => $operacao, 'data_operacao' => $this->toDate($data['dt_operacao'] ?? ''),
                 'valor_desconto' => $this->toDecimal($data['desconto'] ?? ''), 'valor_adicional' => $this->toDecimal($data['adic_fina'] ?? ''),
                 'valor_total' => $this->toDecimal($data['total'] ?? '')])->save();
         }, 3);
@@ -591,9 +592,8 @@ class GenericImport
         if (blank($value)) {
             return null;
         }
-        $v = str_replace(',', '.', trim((string) $value));
-
-        return is_numeric($v) ? (float) $v : null;
+        // Formato brasileiro: "1.234,56" (ponto = milhar, vírgula = decimal).
+        return Quantidade::parseNumero($value);
     }
 
     private function toDate($value): ?string
